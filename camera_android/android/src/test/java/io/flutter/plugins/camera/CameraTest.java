@@ -4,9 +4,12 @@
 
 package io.flutter.plugins.camera;
 
+import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
@@ -64,6 +67,11 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
@@ -1375,6 +1383,193 @@ public class CameraTest {
   }
 
   @Test
+  public void unlockAutoFocus_closedNativeSessionDoesNotCrash() throws CameraAccessException {
+    when(mockCaptureSession.capture(any(), any(), any()))
+        .thenThrow(new IllegalStateException("CameraDevice was already closed"));
+
+    camera.unlockAutoFocus();
+
+    verify(mockDartMessenger).sendCameraErrorEvent(any());
+  }
+
+  @Test
+  public void completeStillCapture_ignoresAClosedSession() throws CameraAccessException {
+    camera.completeStillCapture(mock(CameraCaptureSession.class));
+
+    verify(mockCaptureSession, never()).capture(any(), any(), any());
+  }
+
+  @Test
+  @SuppressWarnings("unchecked")
+  public void close_cancelsPendingPhotoExactlyOnce() {
+    Messages.Result<String> result = mock(Messages.Result.class);
+    OnceResult<String> pending = new OnceResult<>(result);
+    camera.flutterResult = pending;
+    File pictureFile = mock(File.class);
+    camera.captureFile = pictureFile;
+    doAnswer(invocation -> {
+          Messages.Result<String> reply = invocation.getArgument(0);
+          reply.error(new Messages.FlutterError(
+              invocation.getArgument(1), invocation.getArgument(2), null));
+          return null;
+        })
+        .when(mockDartMessenger).error(any(), any(), any(), any());
+
+    camera.close();
+    camera.close();
+    pending.success("late.jpg");
+
+    verify(mockDartMessenger).error(eq(pending), eq("cameraClosed"), any(), any());
+    verify(result).error(any());
+    verify(result, never()).success(any());
+    verify(pictureFile).delete();
+    assertNull(camera.flutterResult);
+    assertNull(camera.captureFile);
+  }
+
+  @Test
+  @SuppressWarnings("unchecked")
+  public void failedCapture_returnsToPreviewSoTheNextPictureIsNotRefused()
+      throws CameraAccessException {
+    Messages.Result<String> pending = mock(Messages.Result.class);
+    camera.flutterResult = pending;
+    camera.cameraCaptureCallback.setCameraState(CameraState.STATE_WAITING_FOCUS);
+    when(mockCaptureSession.setRepeatingRequest(any(), any(), any()))
+        .thenThrow(new IllegalStateException("CameraDevice was already closed"));
+
+    camera.unlockAutoFocus();
+
+    verify(mockDartMessenger).error(eq(pending), eq("cameraAccess"), any(), any());
+    assertEquals(CameraState.STATE_PREVIEW, camera.cameraCaptureCallback.getCameraState());
+    assertNull(camera.flutterResult);
+  }
+
+  @Test
+  public void cameraOpenedAfterClose_isReleasedNotAdopted() {
+    camera.close();
+    CameraDevice device = mock(CameraDevice.class);
+
+    camera.onCameraOpened(device);
+
+    verify(device).close();
+    assertNull(camera.cameraDevice);
+  }
+
+  @Test
+  @SuppressWarnings("unchecked")
+  public void takePicture_afterCloseReturnsAnError() {
+    Messages.Result<String> result = mock(Messages.Result.class);
+    camera.close();
+
+    camera.takePicture(result);
+
+    verify(result).error(any());
+  }
+
+  @Test
+  public void close_cannotOverlapAutofocus() throws Exception {
+    CountDownLatch autofocusEntered = new CountDownLatch(1);
+    CountDownLatch finishAutofocus = new CountDownLatch(1);
+    CountDownLatch closeStarted = new CountDownLatch(1);
+    CountDownLatch deviceClosed = new CountDownLatch(1);
+    CameraDeviceWrapper device = mock(CameraDeviceWrapper.class);
+    camera.cameraDevice = device;
+    doAnswer(invocation -> {
+          deviceClosed.countDown();
+          return null;
+        }).when(device).close();
+    when(mockCaptureSession.capture(any(), any(), any())).thenAnswer(invocation -> {
+      autofocusEntered.countDown();
+      if (!finishAutofocus.await(3, TimeUnit.SECONDS)) {
+        throw new AssertionError("Autofocus test timed out");
+      }
+      return 0;
+    });
+    ExecutorService workers = Executors.newFixedThreadPool(2);
+    try {
+      Future<?> autofocus = workers.submit(() -> camera.unlockAutoFocus());
+      assertTrue(autofocusEntered.await(3, TimeUnit.SECONDS));
+      Future<?> closing = workers.submit(() -> {
+        closeStarted.countDown();
+        camera.close();
+      });
+      assertTrue(closeStarted.await(3, TimeUnit.SECONDS));
+      assertFalse(deviceClosed.await(100, TimeUnit.MILLISECONDS));
+      finishAutofocus.countDown();
+      autofocus.get(3, TimeUnit.SECONDS);
+      closing.get(3, TimeUnit.SECONDS);
+      assertEquals(0, deviceClosed.getCount());
+    } finally {
+      finishAutofocus.countDown();
+      workers.shutdownNow();
+    }
+  }
+
+  @Test
+  @SuppressWarnings("unchecked")
+  public void onImageAvailable_writesOutsideTheMonitorWithItsOwnResult() {
+    ImageReader reader = mock(ImageReader.class);
+    android.media.Image image = jpegImage(new byte[] {0x42, 0x13});
+    when(reader.acquireNextImage()).thenReturn(image);
+    camera.pictureImageReader = reader;
+    Messages.Result<String> original = mock(Messages.Result.class);
+    Messages.Result<String> later = mock(Messages.Result.class);
+    camera.flutterResult = original;
+    File pictureFile = mock(File.class);
+    camera.captureFile = pictureFile;
+    camera.cameraCaptureCallback.setCameraState(CameraState.STATE_CAPTURING);
+    try (MockedConstruction<ImageSaver> saver = Mockito.mockConstruction(
+        ImageSaver.class,
+        (mockSaver, context) -> {
+          assertArrayEquals(new byte[] {0x42, 0x13}, (byte[]) context.arguments().get(0));
+          assertSame(pictureFile, context.arguments().get(1));
+          ImageSaver.Callback callback = (ImageSaver.Callback) context.arguments().get(2);
+          doAnswer(invocation -> {
+            // Disk I/O must never hold the monitor that close() and main-thread calls need.
+            assertFalse(Thread.holdsLock(camera));
+            verify(image).close();
+            // The save owns its result: close or a new picture cannot affect it.
+            assertNull(camera.flutterResult);
+            camera.flutterResult = later;
+            camera.close();
+            callback.onComplete("photo.jpg");
+            return null;
+          }).when(mockSaver).run();
+        })) {
+      camera.onImageAvailable(reader);
+
+      verify(saver.constructed().get(0)).run();
+      verify(mockDartMessenger).finish(original, "photo.jpg");
+      verify(mockDartMessenger, never()).finish(eq(later), any());
+      verify(mockDartMessenger, never()).error(eq(original), any(), any(), any());
+      verify(pictureFile, never()).delete();
+    }
+  }
+
+  @Test
+  public void onImageAvailable_withoutAPendingPhotoDiscardsTheFrame() {
+    ImageReader reader = mock(ImageReader.class);
+    android.media.Image image = jpegImage(new byte[] {0x01});
+    when(reader.acquireNextImage()).thenReturn(image);
+    camera.pictureImageReader = reader;
+    camera.flutterResult = null;
+    try (MockedConstruction<ImageSaver> saver = Mockito.mockConstruction(ImageSaver.class)) {
+      camera.onImageAvailable(reader);
+
+      verify(image).close();
+      assertTrue(saver.constructed().isEmpty());
+    }
+  }
+
+  private static android.media.Image jpegImage(byte[] data) {
+    android.media.Image image = mock(android.media.Image.class);
+    android.media.Image.Plane plane = mock(android.media.Image.Plane.class);
+    when(plane.getBuffer()).thenReturn(java.nio.ByteBuffer.wrap(data));
+    when(image.getPlanes()).thenReturn(new android.media.Image.Plane[] {plane});
+    return image;
+  }
+
+  @Test
   public void close_doesNotCloseCaptureSessionWhenCameraDeviceNonNull() {
     ArrayList<CaptureRequest.Builder> mockRequestBuilders = new ArrayList<>();
     mockRequestBuilders.add(mock(CaptureRequest.Builder.class));
@@ -1534,6 +1729,8 @@ public class CameraTest {
     camera.mediaRecorder = mockMediaRecorder;
     camera.recordingVideo = true;
     camera.captureSession = mockCaptureSession;
+    // APMEX: this copy refuses takePicture() unless a camera device is open.
+    camera.cameraDevice = mock(CameraDeviceWrapper.class);
 
     // Avoid real preview restart work in stopVideoRecording.
     Camera cameraSpy = spy(camera);

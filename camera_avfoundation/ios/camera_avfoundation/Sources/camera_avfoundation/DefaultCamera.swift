@@ -27,8 +27,48 @@ final class DefaultCamera: NSObject, Camera {
 
   var minimumExposureOffset: CGFloat { CGFloat(captureDevice.minExposureTargetBias) }
   var maximumExposureOffset: CGFloat { CGFloat(captureDevice.maxExposureTargetBias) }
-  var minimumAvailableZoomFactor: CGFloat { captureDevice.minAvailableVideoZoomFactor }
-  var maximumAvailableZoomFactor: CGFloat { captureDevice.maxAvailableVideoZoomFactor }
+  // APMEX: zoom levels exchanged with Dart are relative to the main lens; see zoomBase.
+  var minimumAvailableZoomFactor: CGFloat {
+    captureDevice.minAvailableVideoZoomFactor / zoomBase
+  }
+  var maximumAvailableZoomFactor: CGFloat {
+    captureDevice.maxAvailableVideoZoomFactor / zoomBase
+  }
+
+  /// APMEX: on a triple or dual-wide virtual camera, videoZoomFactor 1.0 is the
+  /// ultra-wide lens and the main (wide) lens starts at the first switch-over
+  /// factor, 2.0 on current iPhones. Dividing by that keeps 1.0 meaning the
+  /// main lens for Dart, as on a plain wide camera, and makes the ultra-wide
+  /// 0.5. 1 for every other device.
+  private var zoomBase: CGFloat {
+    let device = captureDevice.avDevice
+    guard
+      device.deviceType == .builtInTripleCamera || device.deviceType == .builtInDualWideCamera,
+      let handoff = device.virtualDeviceSwitchOverVideoZoomFactors.first
+    else { return 1 }
+    return CGFloat(truncating: handoff)
+  }
+
+  /// APMEX: a virtual camera opens on its ultra-wide lens (videoZoomFactor 1.0);
+  /// start it on the main lens instead. Constituent switching is automatic by
+  /// default, so it still moves to the ultra-wide for close subjects.
+  private var needsInitialZoom = true
+
+  private func applyInitialZoom() {
+    guard needsInitialZoom else { return }
+    let base = zoomBase
+    guard base != 1 else {
+      needsInitialZoom = false
+      return
+    }
+    do {
+      try captureDevice.lockForConfiguration()
+    } catch {
+      return
+    }
+    captureDevice.videoZoomFactor = base
+    captureDevice.unlockForConfiguration()
+  }
 
   /// The queue on which `latestPixelBuffer` property is accessed.
   /// To avoid unnecessary contention, do not access `latestPixelBuffer` on the `captureSessionQueue`.
@@ -237,6 +277,7 @@ final class DefaultCamera: NSObject, Camera {
       try setCaptureSessionPreset(mediaSettings.resolutionPreset)
     }
 
+    applyInitialZoom()
     updateOrientation()
 
     // Handle video and audio interruptions and errors. Interruption can happen for example by
@@ -485,6 +526,10 @@ final class DefaultCamera: NSObject, Camera {
   func start() {
     videoCaptureSession.startRunning()
     audioCaptureSession.startRunning()
+    // APMEX: again once running, in case the session's format reset the zoom;
+    // after that the app's own zoom changes are kept.
+    applyInitialZoom()
+    needsInitialZoom = false
   }
 
   func stop() {
@@ -964,14 +1009,17 @@ final class DefaultCamera: NSObject, Camera {
   }
 
   func setZoomLevel(_ zoom: CGFloat, withCompletion completion: @escaping (FlutterError?) -> Void) {
-    if zoom < captureDevice.minAvailableVideoZoomFactor
-      || zoom > captureDevice.maxAvailableVideoZoomFactor
+    // APMEX: compared and applied relative to the main lens; see zoomBase.
+    // A small tolerance lets 0.5 reach the ultra-wide despite rounding.
+    let tolerance: CGFloat = 0.001
+    if zoom < minimumAvailableZoomFactor - tolerance
+      || zoom > maximumAvailableZoomFactor + tolerance
     {
       completion(
         FlutterError(
           code: "ZOOM_ERROR",
           message:
-            "Zoom level out of bounds (zoom level should be between \(captureDevice.minAvailableVideoZoomFactor) and \(captureDevice.maxAvailableVideoZoomFactor).",
+            "Zoom level out of bounds (zoom level should be between \(minimumAvailableZoomFactor) and \(maximumAvailableZoomFactor).",
           details: nil))
       return
     }
@@ -983,7 +1031,9 @@ final class DefaultCamera: NSObject, Camera {
       return
     }
 
-    captureDevice.videoZoomFactor = zoom
+    captureDevice.videoZoomFactor = min(
+      max(zoom * zoomBase, captureDevice.minAvailableVideoZoomFactor),
+      captureDevice.maxAvailableVideoZoomFactor)
     captureDevice.unlockForConfiguration()
     completion(nil)
   }

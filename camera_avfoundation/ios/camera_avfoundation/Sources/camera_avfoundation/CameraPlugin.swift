@@ -144,6 +144,19 @@ extension CameraPlugin: FCPCameraApi {
 
       var reply: [FCPPlatformCameraDescription] = []
 
+      // APMEX: the back multi-lens camera comes first, so apps taking the first
+      // back camera get it. Like the Camera app, it switches to the ultra-wide
+      // lens by itself when the subject is closer than the main lens can focus
+      // (macro). See APMEX_PATCH.md.
+      if let macro = CameraPlugin.macroCapableBackCamera() {
+        reply.append(
+          FCPPlatformCameraDescription.make(
+            withName: macro.uniqueID,
+            lensDirection: .back,
+            lensType: .wide
+          ))
+      }
+
       for device in devices {
         let lensFacing = strongSelf.platformLensDirection(for: device)
         let lensType = strongSelf.platformLensType(for: device)
@@ -157,6 +170,23 @@ extension CameraPlugin: FCPCameraApi {
 
       completion(reply, nil)
     }
+  }
+
+  /// APMEX: the back triple or dual-wide virtual camera, when its ultra-wide
+  /// lens can autofocus. On phones whose ultra-wide is fixed-focus there is no
+  /// macro to switch to (and their main lens focuses closer anyway), so they
+  /// keep the plain wide camera.
+  static func macroCapableBackCamera() -> AVCaptureDevice? {
+    for type in [AVCaptureDevice.DeviceType.builtInTripleCamera, .builtInDualWideCamera] {
+      guard let device = AVCaptureDevice.default(type, for: .video, position: .back) else {
+        continue
+      }
+      let ultraWideFocuses = device.constituentDevices.contains {
+        $0.deviceType == .builtInUltraWideCamera && $0.isFocusModeSupported(.autoFocus)
+      }
+      if ultraWideFocuses { return device }
+    }
+    return nil
   }
 
   private func platformLensDirection(for device: CaptureDevice) -> FCPPlatformCameraLensDirection {
@@ -180,7 +210,7 @@ extension CameraPlugin: FCPCameraApi {
       return .telephoto
     case .builtInUltraWideCamera:
       return .ultraWide
-    case .builtInDualWideCamera:
+    case .builtInDualWideCamera, .builtInTripleCamera:
       return .wide
     default:
       return .unknown

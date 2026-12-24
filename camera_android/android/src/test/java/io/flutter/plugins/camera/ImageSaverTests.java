@@ -83,6 +83,16 @@ public class ImageSaverTests {
   }
 
   @Test
+  public void copiedBytesAreWrittenWithoutTheImage() throws IOException {
+    byte[] copied = ImageSaver.copyBytes(mockImage);
+    new ImageSaver(copied, mockFile, mockCallback).run();
+
+    verify(mockFileOutputStream, times(1)).write(new byte[] {0x42, 0x00, 0x13});
+    verify(mockCallback, times(1)).onComplete("absolute/path");
+    verify(mockImage, never()).close();
+  }
+
+  @Test
   public void runCallsErrorOnCloseIoexception() throws IOException {
     doThrow(new IOException("message")).when(mockFileOutputStream).close();
     imageSaver.run();

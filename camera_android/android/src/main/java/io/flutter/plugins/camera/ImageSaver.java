@@ -6,6 +6,7 @@ package io.flutter.plugins.camera;
 
 import android.media.Image;
 import androidx.annotation.NonNull;
+import androidx.annotation.Nullable;
 import androidx.annotation.VisibleForTesting;
 import java.io.File;
 import java.io.FileNotFoundException;
@@ -16,8 +17,11 @@ import java.nio.ByteBuffer;
 /** Saves a JPEG {@link Image} into the specified {@link File}. */
 public class ImageSaver implements Runnable {
 
-  /** The JPEG image */
-  private final Image image;
+  /** The JPEG image, or null when its bytes were already copied out. */
+  @Nullable private final Image image;
+
+  /** The JPEG bytes copied from an already closed image, when image is null. */
+  @Nullable private final byte[] bytes;
 
   /** The file we save the image into. */
   private final File file;
@@ -34,15 +38,34 @@ public class ImageSaver implements Runnable {
    */
   ImageSaver(@NonNull Image image, @NonNull File file, @NonNull Callback callback) {
     this.image = image;
+    this.bytes = null;
     this.file = file;
     this.callback = callback;
   }
 
-  @Override
-  public void run() {
+  /**
+   * Saves JPEG bytes copied with {@link #copyBytes}, so the Image could be released (under the
+   * camera lock) before this writes the file.
+   */
+  ImageSaver(@NonNull byte[] bytes, @NonNull File file, @NonNull Callback callback) {
+    this.image = null;
+    this.bytes = bytes;
+    this.file = file;
+    this.callback = callback;
+  }
+
+  /** Copies a JPEG Image's data; the caller still closes the Image. */
+  @NonNull
+  static byte[] copyBytes(@NonNull Image image) {
     ByteBuffer buffer = image.getPlanes()[0].getBuffer();
     byte[] bytes = new byte[buffer.remaining()];
     buffer.get(bytes);
+    return bytes;
+  }
+
+  @Override
+  public void run() {
+    byte[] bytes = image == null ? this.bytes : copyBytes(image);
     FileOutputStream output = null;
     try {
       output = FileOutputStreamFactory.create(file);
@@ -53,7 +76,7 @@ public class ImageSaver implements Runnable {
     } catch (IOException e) {
       callback.onError("IOError", "Failed saving image");
     } finally {
-      image.close();
+      if (image != null) image.close();
       if (null != output) {
         try {
           output.close();

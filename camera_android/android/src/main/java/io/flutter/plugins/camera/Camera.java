@@ -111,7 +111,7 @@ class Camera
   private final Activity activity;
 
   /** A {@link CameraCaptureSession.CaptureCallback} that handles events related to JPEG capture. */
-  private final CameraCaptureCallback cameraCaptureCallback;
+  @VisibleForTesting final CameraCaptureCallback cameraCaptureCallback;
 
   /** A {@link Handler} for running tasks in the background. */
   Handler backgroundHandler;
@@ -135,8 +135,8 @@ class Camera
   /** True when the preview is paused. */
   @VisibleForTesting boolean pausedPreview;
 
-  /** File used for still image capture (takePicture). */
-  private File captureFile;
+  /** File used for still image capture (takePicture); null when no photo is pending. */
+  @VisibleForTesting @Nullable File captureFile;
 
   /**
    * File used for video recording. Kept separate from {@link #captureFile} so that calling
@@ -151,7 +151,29 @@ class Camera
   /** Holds the last known capture properties */
   private CameraCaptureProperties captureProps;
 
-  Messages.Result<String> flutterResult;
+  /** The pending still photo's result; null once it is failed or handed to its image save. */
+  @Nullable Messages.Result<String> flutterResult;
+
+  /** True once close() has run: a device that finishes opening afterwards is released. */
+  private boolean closed;
+
+  // Called under the Camera monitor, also used by still-capture callbacks and
+  // close. DartMessenger posts replies to the main thread. A pending photo is
+  // failed once: its file is deleted and the still-capture sequence is left, so
+  // a precapture timeout cannot later take a photo nobody will receive and the
+  // next takePicture is not refused as already active.
+  private void failCapture(String code, @Nullable String message) {
+    final Messages.Result<String> result = flutterResult;
+    if (result == null) return;
+    flutterResult = null;
+    if (captureFile != null) {
+      //noinspection ResultOfMethodCallIgnored
+      captureFile.delete();
+      captureFile = null;
+    }
+    cameraCaptureCallback.setCameraState(CameraState.STATE_PREVIEW);
+    dartMessenger.error(result, code, message, null);
+  }
 
   /** A CameraDeviceWrapper implementation that forwards calls to a CameraDevice. */
   private class DefaultCameraDeviceWrapper implements CameraDeviceWrapper {
@@ -350,6 +372,43 @@ class Camera
     }
   }
 
+  @VisibleForTesting
+  synchronized void onCameraOpened(@NonNull CameraDevice device) {
+    // close() ran while the device was opening: release it rather than adopt it,
+    // or the camera stays held by this process.
+    if (closed) {
+      device.close();
+      return;
+    }
+    cameraDevice = new DefaultCameraDeviceWrapper(device);
+    try {
+      final ResolutionFeature resolutionFeature = cameraFeatures.getResolution();
+      // only send initialization if we werent already recording and switching cameras
+      Runnable onSuccess =
+          recordingVideo
+              ? null
+              : () ->
+                  dartMessenger.sendCameraInitializedEvent(
+                      resolutionFeature.getPreviewSize().getWidth(),
+                      resolutionFeature.getPreviewSize().getHeight(),
+                      cameraFeatures.getExposureLock().getValue(),
+                      cameraFeatures.getAutoFocus().getValue(),
+                      cameraFeatures.getExposurePoint().checkIsSupported(),
+                      cameraFeatures.getFocusPoint().checkIsSupported());
+      startPreview(onSuccess);
+    } catch (Exception e) {
+      String message =
+          (e.getMessage() == null)
+              ? (e.getClass().getName() + " occurred while opening camera.")
+              : e.getMessage();
+      if (BuildConfig.DEBUG) {
+        Log.i(TAG, "open | onOpened error: " + message);
+      }
+      dartMessenger.sendCameraErrorEvent(message);
+      close();
+    }
+  }
+
   @SuppressLint("MissingPermission")
   public void open(Integer imageFormatGroup) throws CameraAccessException {
     this.imageFormatGroup = imageFormatGroup;
@@ -388,32 +447,7 @@ class Camera
         new CameraDevice.StateCallback() {
           @Override
           public void onOpened(@NonNull CameraDevice device) {
-            cameraDevice = new DefaultCameraDeviceWrapper(device);
-            try {
-              // only send initialization if we werent already recording and switching cameras
-              Runnable onSuccess =
-                  recordingVideo
-                      ? null
-                      : () ->
-                          dartMessenger.sendCameraInitializedEvent(
-                              resolutionFeature.getPreviewSize().getWidth(),
-                              resolutionFeature.getPreviewSize().getHeight(),
-                              cameraFeatures.getExposureLock().getValue(),
-                              cameraFeatures.getAutoFocus().getValue(),
-                              cameraFeatures.getExposurePoint().checkIsSupported(),
-                              cameraFeatures.getFocusPoint().checkIsSupported());
-              startPreview(onSuccess);
-            } catch (Exception e) {
-              String message =
-                  (e.getMessage() == null)
-                      ? (e.getClass().getName() + " occurred while opening camera.")
-                      : e.getMessage();
-              if (BuildConfig.DEBUG) {
-                Log.i(TAG, "open | onOpened error: " + message);
-              }
-              dartMessenger.sendCameraErrorEvent(message);
-              close();
-            }
+            onCameraOpened(device);
           }
 
           @Override
@@ -422,8 +456,11 @@ class Camera
 
             // Prevents calls to methods that would otherwise result in IllegalStateException
             // exceptions.
-            cameraDevice = null;
-            closeCaptureSession();
+            synchronized (Camera.this) {
+              cameraDevice = null;
+              closeCaptureSession();
+              failCapture("cameraClosed", "The camera was closed.");
+            }
             dartMessenger.sendCameraClosingEvent();
           }
 
@@ -517,18 +554,23 @@ class Camera
           @Override
           public void onConfigured(@NonNull CameraCaptureSession session) {
             Log.i(TAG, "CameraCaptureSession onConfigured");
-            // Camera was already closed.
-            if (cameraDevice == null || captureSessionClosed) {
-              dartMessenger.sendCameraErrorEvent("The camera was closed during configuration.");
-              return;
+            // Check and adopt under the monitor: otherwise close() can run between
+            // the two and this would revive a session of a closed camera.
+            synchronized (Camera.this) {
+              // Camera was already closed.
+              if (cameraDevice == null || captureSessionClosed) {
+                dartMessenger.sendCameraErrorEvent("The camera was closed during configuration.");
+                return;
+              }
+              captureSession = session;
+
+              Log.i(TAG, "Updating builder settings");
+              updateBuilderSettings(previewRequestBuilder);
+
+              refreshPreviewCaptureSession(
+                  onSuccessCallback,
+                  (code, message) -> dartMessenger.sendCameraErrorEvent(message));
             }
-            captureSession = session;
-
-            Log.i(TAG, "Updating builder settings");
-            updateBuilderSettings(previewRequestBuilder);
-
-            refreshPreviewCaptureSession(
-                onSuccessCallback, (code, message) -> dartMessenger.sendCameraErrorEvent(message));
           }
 
           @Override
@@ -583,7 +625,7 @@ class Camera
   }
 
   // Send a repeating request to refresh  capture session.
-  void refreshPreviewCaptureSession(
+  synchronized void refreshPreviewCaptureSession(
       @Nullable Runnable onSuccessCallback, @NonNull ErrorCallback onErrorCallback) {
     Log.i(TAG, "refreshPreviewCaptureSession");
 
@@ -631,7 +673,11 @@ class Camera
         CameraDevice.TEMPLATE_RECORD, successCallback, surfaces.toArray(new Surface[0]));
   }
 
-  public void takePicture(@NonNull final Messages.Result<String> result) {
+  public synchronized void takePicture(@NonNull final Messages.Result<String> result) {
+    if (cameraDevice == null || captureSession == null || pictureImageReader == null) {
+      result.error(new Messages.FlutterError("cameraClosed", "The camera was closed.", null));
+      return;
+    }
     // Only take one picture at a time.
     if (cameraCaptureCallback.getCameraState() != CameraState.STATE_PREVIEW) {
       result.error(
@@ -640,7 +686,7 @@ class Camera
       return;
     }
 
-    flutterResult = result;
+    flutterResult = new OnceResult<>(result);
 
     // Create temporary file.
     final File outputDir = applicationContext.getCacheDir();
@@ -648,7 +694,7 @@ class Camera
       captureFile = File.createTempFile("CAP", ".jpg", outputDir);
       captureTimeouts.reset();
     } catch (IOException | SecurityException e) {
-      dartMessenger.error(flutterResult, "cannotCreateFile", e.getMessage(), null);
+      failCapture("cannotCreateFile", e.getMessage());
       return;
     }
 
@@ -668,7 +714,8 @@ class Camera
    * Run the precapture sequence for capturing a still image. This method should be called when a
    * response is received in {@link #cameraCaptureCallback} from lockFocus().
    */
-  private void runPrecaptureSequence() {
+  private synchronized void runPrecaptureSequence() {
+    if (captureSession == null) return;
     Log.i(TAG, "runPrecaptureSequence");
     try {
       // First set precapture state to idle or else it can hang in STATE_WAITING_PRECAPTURE_START.
@@ -681,7 +728,7 @@ class Camera
       // Repeating request to refresh preview session.
       refreshPreviewCaptureSession(
           null,
-          (code, message) -> dartMessenger.error(flutterResult, "cameraAccess", message, null));
+          (code, message) -> failCapture("cameraAccess", message));
 
       // Start precapture.
       cameraCaptureCallback.setCameraState(CameraState.STATE_WAITING_PRECAPTURE_START);
@@ -698,8 +745,8 @@ class Camera
               CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER_IDLE),
           backgroundHandler);
 
-    } catch (CameraAccessException e) {
-      e.printStackTrace();
+    } catch (CameraAccessException | IllegalStateException e) {
+      failCapture("cameraAccess", e.getMessage());
     }
   }
 
@@ -729,19 +776,19 @@ class Camera
    * Capture a still picture. This method should be called when a response is received {@link
    * #cameraCaptureCallback} from both lockFocus().
    */
-  private void takePictureAfterPrecapture() {
+  private synchronized void takePictureAfterPrecapture() {
     Log.i(TAG, "captureStillPicture");
     cameraCaptureCallback.setCameraState(CameraState.STATE_CAPTURING);
 
-    if (cameraDevice == null) {
+    if (cameraDevice == null || captureSession == null || pictureImageReader == null) {
       return;
     }
     // This is the CaptureRequest.Builder that is used to take a picture.
     CaptureRequest.Builder stillBuilder;
     try {
       stillBuilder = cameraDevice.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE);
-    } catch (CameraAccessException e) {
-      dartMessenger.error(flutterResult, "cameraAccess", e.getMessage(), null);
+    } catch (CameraAccessException | IllegalStateException e) {
+      failCapture("cameraAccess", e.getMessage());
       return;
     }
     stillBuilder.addTarget(pictureImageReader.getSurface());
@@ -770,16 +817,23 @@ class Camera
               @NonNull CameraCaptureSession session,
               @NonNull CaptureRequest request,
               @NonNull TotalCaptureResult result) {
-            unlockAutoFocus();
+            completeStillCapture(session);
           }
         };
 
     try {
       Log.i(TAG, "sending capture request");
       captureSession.capture(stillBuilder.build(), captureCallback, backgroundHandler);
-    } catch (CameraAccessException e) {
-      dartMessenger.error(flutterResult, "cameraAccess", e.getMessage(), null);
+    } catch (CameraAccessException | IllegalStateException e) {
+      failCapture("cameraAccess", e.getMessage());
     }
+  }
+
+  @VisibleForTesting
+  synchronized void completeStillCapture(CameraCaptureSession session) {
+    // A callback from a closed session must never operate on a later session.
+    if (session != captureSession) return;
+    unlockAutoFocus();
   }
 
   @SuppressWarnings("deprecation")
@@ -819,7 +873,7 @@ class Camera
     lockAutoFocus();
   }
 
-  private void lockAutoFocus() {
+  private synchronized void lockAutoFocus() {
     Log.i(TAG, "lockAutoFocus");
     if (captureSession == null) {
       Log.i(TAG, "[unlockAutoFocus] captureSession null, returning");
@@ -836,17 +890,18 @@ class Camera
           createTriggerResetCallback(
               CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_IDLE),
           backgroundHandler);
-    } catch (CameraAccessException e) {
+    } catch (CameraAccessException | IllegalStateException e) {
       String message =
           (e.getMessage() == null)
               ? "CameraAccessException occurred while locking autofocus."
               : e.getMessage();
       dartMessenger.sendCameraErrorEvent(message);
+      failCapture("cameraAccess", message);
     }
   }
 
   /** Cancel and reset auto focus state and refresh the preview session. */
-  void unlockAutoFocus() {
+  synchronized void unlockAutoFocus() {
     Log.i(TAG, "unlockAutoFocus");
     if (captureSession == null) {
       Log.i(TAG, "[unlockAutoFocus] captureSession null, returning");
@@ -863,7 +918,7 @@ class Camera
           CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_IDLE);
 
       captureSession.capture(previewRequestBuilder.build(), null, backgroundHandler);
-    } catch (CameraAccessException e) {
+    } catch (CameraAccessException | IllegalStateException e) {
       String message =
           (e.getMessage() == null)
               ? "CameraAccessException occurred while unlocking autofocus."
@@ -874,8 +929,7 @@ class Camera
 
     refreshPreviewCaptureSession(
         null,
-        (errorCode, errorMessage) ->
-            dartMessenger.error(flutterResult, errorCode, errorMessage, null));
+        (errorCode, errorMessage) -> failCapture(errorCode, errorMessage));
   }
 
   public void startVideoRecording(
@@ -1287,28 +1341,55 @@ class Camera
   public void onImageAvailable(ImageReader reader) {
     Log.i(TAG, "onImageAvailable");
 
-    // Use acquireNextImage since image reader is only for one image.
-    Image image = reader.acquireNextImage();
-    if (image == null) {
-      return;
+    final Messages.Result<String> result;
+    final File file;
+    final byte[] bytes;
+    // Copy the JPEG and release its Image under the same monitor as close, so
+    // closure cannot invalidate the buffer midway. The file is written after the
+    // monitor is released: close and other main-thread calls never wait on I/O.
+    synchronized (this) {
+      // A closed reader's late callback has nothing left to read.
+      if (reader != pictureImageReader) return;
+
+      // Use acquireNextImage since image reader is only for one image.
+      Image image = reader.acquireNextImage();
+      if (image == null) {
+        return;
+      }
+      try {
+        // No pending photo (failed or cancelled): discard the frame so it neither
+        // fills the single-image reader nor leaves a file nobody will delete.
+        if (flutterResult == null || captureFile == null) return;
+        bytes = ImageSaver.copyBytes(image);
+        result = flutterResult;
+        file = captureFile;
+        // The save below owns this result and file; close can no longer fail it.
+        flutterResult = null;
+        captureFile = null;
+      } finally {
+        image.close();
+      }
+      cameraCaptureCallback.setCameraState(CameraState.STATE_PREVIEW);
     }
 
-    backgroundHandler.post(
-        new ImageSaver(
-            image,
-            captureFile,
+    // This callback already runs on the camera worker.
+    new ImageSaver(
+            bytes,
+            file,
             new ImageSaver.Callback() {
               @Override
               public void onComplete(@NonNull String absolutePath) {
-                dartMessenger.finish(flutterResult, absolutePath);
+                dartMessenger.finish(result, absolutePath);
               }
 
               @Override
               public void onError(@NonNull String errorCode, @NonNull String errorMessage) {
-                dartMessenger.error(flutterResult, errorCode, errorMessage, null);
+                //noinspection ResultOfMethodCallIgnored
+                file.delete();
+                dartMessenger.error(result, errorCode, errorMessage, null);
               }
-            }));
-    cameraCaptureCallback.setCameraState(CameraState.STATE_PREVIEW);
+            })
+        .run();
   }
 
   @VisibleForTesting
@@ -1384,7 +1465,7 @@ class Camera
     imageStreamReader.subscribeListener(this.captureProps, imageStreamSink, backgroundHandler);
   }
 
-  void closeCaptureSession() {
+  synchronized void closeCaptureSession() {
     if (captureSession != null) {
       Log.i(TAG, "closeCaptureSession");
 
@@ -1393,8 +1474,11 @@ class Camera
     }
   }
 
-  public void close() {
+  public synchronized void close() {
     Log.i(TAG, "close");
+
+    closed = true;
+    failCapture("cameraClosed", "The camera was closed before the photo completed.");
 
     stopAndReleaseCamera();
 
